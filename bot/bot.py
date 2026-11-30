@@ -19,6 +19,9 @@ from functools import wraps
 import numpy as np
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler
+from starlette.requests import ClientDisconnect
+import cv2
+
 
 app = FastAPI()
 load_dotenv()
@@ -136,23 +139,24 @@ async def receive_weight(request: Request):
 
 @app.post('/image')
 async def receive_image(request: Request):
-    img_bytes = await request.body()
     try:
-        content_type = request.headers.get('Content-Type', '')
-        if 'octet-stream' in content_type:
-            w = int(request.headers.get('X-Frame-Width', 320))
-            h = int(request.headers.get('X-Frame-Height', 240))
-            arr = np.frombuffer(img_bytes, dtype=np.uint8).reshape((h, w, 2))
-            r = (arr[:,:,1] & 0xF8)
-            g = ((arr[:,:,1] & 0x07) << 5) | ((arr[:,:,0] & 0xE0) >> 3)
-            b = (arr[:,:,0] & 0x1F) << 3
-            img = Image.fromarray(np.stack([r, g, b], axis=2).astype(np.uint8))
-        else:
-            buf = _io.BytesIO(img_bytes)
-            buf.seek(0)
-            img = Image.open(buf).convert('RGB')
+        img_bytes = await request.body()
+    except Exception as e:
+        print(f'[CAM] Disconnect: {e}')
+        return {'status': 'error', 'detail': 'disconnected'}
 
-        img_array = np.array(img)
+    if not img_bytes:
+        return {'status': 'error', 'detail': 'empty'}
+
+    try:
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return {'status': 'error', 'detail': 'could not decode'}
+        img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        img.save('debug_frame.jpg')
+
+        img_array    = np.array(img)
         model, mname = pick_model()
 
         def run_yolo():
@@ -160,29 +164,26 @@ async def receive_image(request: Request):
                 img_array,
                 verbose=False,
                 classes=PERSON_AND_BAGS,
-                conf=0.2,
+                conf=0.1,
                 iou=0.4
             )
         results = await asyncio.to_thread(run_yolo)
 
-        person_count = sum(
-            1 for box in results[0].boxes
-            if int(box.cls) == 0
-        )
-        bag_count = sum(
-            1 for box in results[0].boxes
-            if int(box.cls) in [24, 25, 26, 28]
-        )
+        person_count = sum(1 for box in results[0].boxes if int(box.cls) == 0)
+        bag_count    = sum(1 for box in results[0].boxes if int(box.cls) in [24, 25, 26, 28])
+
         LIVE['grams']  = person_count * (FULL_G / MAX_PERSONS)
         LIVE['ts']     = time.time()
         LIVE['source'] = 'camera'
         log_reading(LIVE['grams'])
 
-        print(f'[CAM] {person_count} people, {bag_count} bags')
-        return {"status": "ok", "people": person_count, "bags": bag_count, "model": mname}
+        print(f'[CAM] {person_count} people, {bag_count} bags | model={mname}')
+        return {"status": "ok", "people": person_count, "bags": bag_count}
+
     except Exception as e:
         print(f'[CAM] YOLO failed: {e}')
-        return {'status' : 'error', 'detail' : str(e)}
+        return {'status': 'error', 'detail': str(e)}
+
 def start_receiver():
     import uvicorn
     threading.Thread(
@@ -212,8 +213,8 @@ async def build_live_text() -> str:
     pct = max(0.0, min(1.0, LIVE['grams'] / FULL_G))
     source = {'camera': 'cam', 'weight': 'weight'}.get(LIVE['source'], '')
     return (
-        f"Pattanager - Live\n"
-        f"Load: {pct:0%} ({level(pct)})\n"
+        f"Pattanagere - Live\n"
+        f"Load: {pct:.0%} ({level(pct)})\n"
         f"Weight: {LIVE['grams']:.0f}g\n"
         f"Source: {source} {LIVE['source']}\n\n"
         f'Updated: {now_str}'
